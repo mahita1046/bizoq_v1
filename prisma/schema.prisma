@@ -1,0 +1,441 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// Core Models
+// ============================================================================
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  name          String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  // Age verification (account-level)
+  ageVerificationStatus AgeVerificationStatus @default(NOT_VERIFIED)
+  verifiedName          String?
+  verifiedDOB           DateTime?
+  verifiedPhotoUrl      String? // Photo from verified ID, stored for driver reference
+  
+  // Relations
+  carts           Cart[]
+  orders          Order[]
+  refundRequests  RefundRequest[]
+  ageVerification AgeVerification[]
+}
+
+model Driver {
+  id          String   @id @default(cuid())
+  name        String
+  email       String   @unique
+  phoneNumber String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  // Driver location tracking
+  latestPingLatitude  Float?
+  latestPingLongitude Float?
+  latestPingAt        DateTime?
+  
+  // Relations
+  deliveries      Delivery[]
+  locationTrails  DriverLocationTrail[]
+  tips            Tip[]
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  price       Decimal  @db.Decimal(10, 2)
+  sku         String   @unique
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  ageRestricted Boolean @default(false) // For age verification requirement
+  
+  // Relations
+  cartItems        CartItem[]
+  orderItems       OrderItem[]
+  warehouseProducts WarehouseProduct[]
+}
+
+model Warehouse {
+  id          String   @id @default(cuid())
+  name        String
+  address     String
+  latitude    Float
+  longitude   Float
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  // Geofence zones stored as GeoJSON
+  geofencePolygon Json // GeoJSON polygon
+  
+  // Relations
+  products    WarehouseProduct[]
+  deliveries  Delivery[]
+}
+
+model WarehouseProduct {
+  id          String   @id @default(cuid())
+  warehouseId String
+  productId   String
+  stock       Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  warehouse       Warehouse        @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  product         Product          @relation(fields: [productId], references: [id], onDelete: Cascade)
+  inventoryHolds  InventoryHold[]
+  stockAdjustments StockAdjustment[]
+  
+  @@unique([warehouseId, productId])
+  @@index([warehouseId, productId]) // For quick stock lookups
+  @@index([stock]) // For stock checks and threshold queries
+}
+
+// ============================================================================
+// Inventory Management
+// ============================================================================
+
+model InventoryHold {
+  id               String   @id @default(cuid())
+  warehouseProductId String
+  cartId           String
+  quantity         Int
+  expiresAt        DateTime // 10 minutes from creation
+  createdAt        DateTime @default(now())
+  
+  warehouseProduct WarehouseProduct @relation(fields: [warehouseProductId], references: [id], onDelete: Cascade)
+  cart             Cart             @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  
+  @@index([warehouseProductId]) // For stock checks
+  @@index([expiresAt]) // For cleanup jobs (active holds)
+  @@index([warehouseProductId, expiresAt]) // For active holds by warehouse-product
+  @@index([cartId])
+}
+
+model StockAdjustment {
+  id               String   @id @default(cuid())
+  warehouseProductId String
+  quantity         Int // Negative for decrements, positive for restorations
+  reason           String // e.g., "payment_authorization", "capture_failed_restore", "refund_restore"
+  orderId          String? // Reference to order if applicable
+  createdAt        DateTime @default(now())
+  
+  warehouseProduct WarehouseProduct @relation(fields: [warehouseProductId], references: [id], onDelete: Cascade)
+  
+  @@index([warehouseProductId]) // For stock history lookups
+  @@index([orderId])
+  @@index([createdAt]) // For audit queries
+}
+
+// Global configuration for inventory threshold
+// Assumption: This is stored as a system setting (could also be a simple env var or separate Config model)
+model InventoryConfig {
+  id                    String   @id @default(cuid())
+  stockHoldThreshold    Int      @default(5) // Only hold if stock < this threshold
+  holdDurationMinutes   Int      @default(10)
+  updatedAt             DateTime @updatedAt
+}
+
+// ============================================================================
+// Cart & Orders
+// ============================================================================
+
+model Cart {
+  id          String   @id @default(cuid())
+  userId      String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items       CartItem[]
+  inventoryHolds InventoryHold[]
+}
+
+model CartItem {
+  id          String   @id @default(cuid())
+  cartId      String
+  productId   String
+  quantity    Int
+  createdAt   DateTime @default(now())
+  
+  cart        Cart    @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  product     Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  
+  @@unique([cartId, productId])
+}
+
+model Order {
+  id          String   @id @default(cuid())
+  userId      String
+  orderNumber String   @unique
+  status      OrderStatus @default(PENDING)
+  
+  // Payment
+  paymentStatus      PaymentStatus @default(PENDING)
+  paymentAuthorizedAt DateTime?
+  paymentCapturedAt   DateTime?
+  
+  // Delivery address for geofence calculation
+  deliveryAddress     String
+  deliveryLatitude    Float
+  deliveryLongitude   Float
+  
+  // Totals
+  subtotal           Decimal @db.Decimal(10, 2)
+  deliveryFee        Decimal @db.Decimal(10, 2)
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items       OrderItem[]
+  delivery    Delivery?
+  refundRequest RefundRequest?
+  tips        Tip[]
+  
+  @@index([userId])
+  @@index([status])
+  @@index([paymentStatus])
+}
+
+model OrderItem {
+  id          String   @id @default(cuid())
+  orderId     String
+  productId   String
+  quantity    Int
+  unitPrice   Decimal  @db.Decimal(10, 2)
+  createdAt   DateTime @default(now())
+  
+  order       Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product     Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  
+  @@index([orderId])
+}
+
+// ============================================================================
+// Delivery & Driver Location
+// ============================================================================
+
+model Delivery {
+  id          String   @id @default(cuid())
+  orderId     String   @unique
+  driverId    String
+  warehouseId String
+  
+  status      DeliveryStatus @default(ASSIGNED)
+  
+  // Delivery confirmation
+  deliveredAt DateTime?
+  confirmedAt DateTime? // Customer confirmation
+  
+  // Age verification (delivery-level)
+  ageVerificationRequired Boolean @default(false)
+  ageVerificationStatus   DeliveryAgeVerificationStatus?
+  ageVerificationMethod   AgeVerificationMethod?
+  ageVerificationDOB      DateTime? // For manual entry or scan
+  ageVerificationNotes    String?
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  driver      Driver   @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  warehouse   Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  
+  ageVerifications AgeVerification[]
+  
+  @@index([driverId])
+  @@index([status])
+  @@index([deliveredAt])
+}
+
+model DriverLocationTrail {
+  id          String   @id @default(cuid())
+  driverId    String
+  latitude    Float
+  longitude   Float
+  recordedAt  DateTime @default(now())
+  
+  driver      Driver   @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  
+  @@index([driverId, recordedAt])
+  @@index([recordedAt]) // For cleanup jobs (90-day retention)
+}
+
+// ============================================================================
+// Tips
+// ============================================================================
+
+model Tip {
+  id          String   @id @default(cuid())
+  orderId     String
+  driverId    String
+  
+  // Tip amounts
+  initialAmount   Decimal @db.Decimal(10, 2) @default(0) // Selected at checkout
+  finalAmount     Decimal @db.Decimal(10, 2) // Can be increased post-delivery
+  increaseWindowEndsAt DateTime? // 2 hours after delivery confirmation
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  order       Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  driver      Driver @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  
+  @@unique([orderId])
+  @@index([driverId])
+  @@index([increaseWindowEndsAt]) // For cleanup/validation
+}
+
+// ============================================================================
+// Refunds
+// ============================================================================
+
+model RefundRequest {
+  id          String   @id @default(cuid())
+  orderId     String   @unique
+  userId      String
+  
+  status      RefundStatus @default(PENDING)
+  
+  // Request details
+  reason      RefundReason
+  description String
+  photoUrl    String? // Photo evidence from customer
+  
+  // Eligibility
+  isUnopened          Boolean @default(false)
+  isDefective         Boolean @default(false)
+  isSellerFault       Boolean? // Admin determines this
+  
+  // Approved refund amounts
+  productCostRefund   Decimal? @db.Decimal(10, 2) // Always refunded
+  deliveryFeeRefund   Decimal? @db.Decimal(10, 2) // Only if seller fault
+  // Note: Tips and platform fees are never refunded
+  
+  // Admin
+  approvedBy          String? // Admin user ID
+  approvedAt          DateTime?
+  adminNotes          String?
+  
+  // Timing
+  requestedAt         DateTime @default(now())
+  // Request window: 24 hours from delivery confirmation (checked at application level)
+  
+  order       Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  user        User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  @@index([status])
+  @@index([requestedAt])
+}
+
+// ============================================================================
+// Age Verification
+// ============================================================================
+
+model AgeVerification {
+  id          String   @id @default(cuid())
+  userId      String
+  deliveryId  String?
+  
+  // Verification details
+  status      AgeVerificationStatus
+  verificationProvider String? // e.g., "Persona"
+  verificationProviderId String? // External provider's verification ID
+  
+  // Delivery-level verification
+  verificationMethod   AgeVerificationMethod?
+  verifiedByDriverId   String? // Driver who verified
+  scanDOB              DateTime? // From physical ID scan
+  manualDOB            DateTime? // Manual entry by driver
+  isMatch              Boolean? // Driver's visual match confirmation
+  
+  // Flags for risk-based re-scan
+  isRiskFlagged        Boolean @default(false) // New address, high-value, account flag
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  delivery    Delivery? @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+  
+  @@index([userId])
+  @@index([deliveryId])
+  @@index([status])
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
+
+enum OrderStatus {
+  PENDING           // Order created
+  FULFILLING        // Being fulfilled
+  COMPLETED         // Order completed (delivered and confirmed)
+  CANCELLED         // Cancelled (refund, etc.)
+  FAILED            // Order failed
+}
+
+enum PaymentStatus {
+  PENDING
+  AUTHORIZED        // Stock decremented here
+  CAPTURED
+  FAILED            // Capture failed, stock restored
+}
+
+enum DeliveryStatus {
+  ASSIGNED
+  IN_TRANSIT
+  DELIVERED
+  CONFIRMED
+  FAILED            // Failed verification, refused, etc.
+}
+
+enum DeliveryAgeVerificationStatus {
+  PENDING           // Verification required but not done
+  VERIFIED          // Driver verified match
+  MISMATCH          // Driver marked mismatch
+  SCAN_REQUIRED     // Risk-flagged, requires physical scan
+  MANUAL_VERIFIED   // Fallback manual DOB entry
+  REFUSED           // Cannot verify (no ID, underage, mismatch)
+}
+
+enum AgeVerificationMethod {
+  ACCOUNT_LEVEL     // Verified at account creation
+  VISUAL_MATCH      // Driver visual match with photo
+  ID_SCAN           // Physical ID scan
+  MANUAL_ENTRY      // Manual DOB entry by driver
+}
+
+enum AgeVerificationStatus {
+  NOT_VERIFIED
+  VERIFIED          // Account-level verified
+  EXPIRED           // Verification expired (if applicable)
+}
+
+enum RefundStatus {
+  PENDING           // Waiting for admin approval
+  APPROVED          // Approved, refund processed
+  REJECTED          // Rejected by admin
+}
+
+enum RefundReason {
+  UNOPENED          // Product unopened
+  DEFECTIVE         // Defective/non-functional
+  WRONG_ITEM        // Wrong item sent (seller fault)
+  DAMAGED_IN_TRANSIT // Damaged during delivery (seller fault)
+}
+
